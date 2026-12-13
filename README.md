@@ -7,7 +7,7 @@
 - **主从双角色**：同一个 `mb_t` 实例通过 `cfg.mode` 切换从站 / 主站
 - **8 个功能码**：FC1/2/3/4（读）、FC5/6（单点写）、FC15/16（多点写），从站执行与主站发起两侧均完整支持
 - **T3.5 静默判帧**：`mb_rx()` 投递字节，`mb_poll()` 检测帧间静默后定帧——不绑定 UART IDLE 中断或 DMA，任何字节投递路径（中断、轮询、USB-CDC 回调）都能接入
-- **传输层仅靠回调**：只依赖 `write()`（同步发送）与 `millis()`（单调毫秒时钟）两个回调，`set_tx()` 可选（RS-485 DE/RE 方向控制）；移植即"实现三个函数"
+- **传输层仅靠回调**：只依赖 `write()`（同步发送）与 `millis()`（单调毫秒时钟）两个回调，`set_tx()` 可选（RS-485 DE/RE 方向控制）；接上硬件只需写这两个回调（RS-485 再加 `set_tx()`）
 - **协议级错误分级**：协议异常码（回异常帧）/ 链路错误（按规范保持静默）/ 用法错误 / 配置错误，同一枚举 + `mb_err_classify()` 统一分类，并附全局诊断钩子与收发统计
 - **无硬件即可联调**：内置内存传输 `mb_memory_t`，PC 上把两个实例对接即可做主从回环自测
 - **严格编译**：GCC 下 `-Wall -Wextra -Wpedantic -Werror` 零告警
@@ -49,15 +49,14 @@ ModBus-RTU/
 │   ├── modbus.h            #   实例 / 配置 / 数据路径 / 主站接口
 │   ├── modbus_config.h     #   编译期配置（帧长、T3.5、超时）
 │   ├── modbus_error.h      #   错误码、分级与诊断
-│   └── modbus_memory.h     #   内存传输（测试 / 仿真用）
+│   └── modbus_memory.h     #   内存传输（仿真 / 调试用）
 ├── src/
-│   ├── core/               # 协议核心：crc / frame / func / map（可独立单测）
-│   ├── engine/             # 引擎：判帧、从站状态机、主站查询状态机
-│   ├── error/              # 错误分类与上报
-│   └── port/               # 内存传输实现
-└── tests/
-    ├── test_modbus.c       # 本机测试：core 单测 + 内存回环（CTest 注册）
-    └── stm32f407ve/        # STM32F407VE 板端自测（独立交叉编译工程）
+│   ├── core/               #   协议核心：crc / frame / func / map
+│   ├── engine/             #   引擎：判帧、从站状态机、主站查询状态机
+│   ├── error/              #   错误分类与上报
+│   └── port/               #   内存传输实现
+└── docs/
+    └── modbus-rtu-design.md  # 协议原理与设计文档
 ```
 
 ## 构建
@@ -66,29 +65,7 @@ ModBus-RTU/
 cmake -S . -B build
 cmake --build build
 # 产物：build/libmodbus.a
-
-ctest --test-dir build --output-on-failure   # 跑本机测试
-# 或直接执行：build/modbus_tests
 ```
-
-本机测试不依赖硬件、也不依赖操作系统：core 层用例直接调用协议函数，
-联调用例用 `mb_memory_t` 把主站与从站接在一起，假时钟推进 T3.5 与超时。
-
-### 在 STM32F407VE 上跑板端自测
-
-`tests/stm32f407ve/` 是一个**独立**的交叉编译工程（只用 ARM GCC，不依赖 CMSIS/HAL/CubeMX），
-把协议栈放到 Cortex-M4 上跑一遍：内存回环覆盖 6 个功能码（FC1/3/5/6/15/16）与异常/广播/静默/超时，
-再用一根 PA9–PA10 跳线做真实 UART 自环。
-
-```bash
-cmake -S tests/stm32f407ve -B build-stm32f407ve \
-      -DCMAKE_TOOLCHAIN_FILE=tests/stm32f407ve/cmake/arm-none-eabi.cmake
-cmake --build build-stm32f407ve
-cmake --build build-stm32f407ve --target flash   # 接了 ST-Link 时
-```
-
-接线、烧录、预期输出，以及在没有硬件的机器上能验证到什么，见
-[tests/stm32f407ve/README.md](tests/stm32f407ve/README.md)。
 
 MSVC 下启用 `/W4 /WX`，GCC/Clang 下启用 `-Wall -Wextra -Wpedantic -Werror`；不想把告警当错误可加 `-DMODBUS_WERROR=OFF`。
 
@@ -180,6 +157,7 @@ if (mb_master_send(&mb, &q) == MB_OK){
 | `mb_map_shared()` | 把线圈/离散输入/输入寄存器/保持寄存器绑到同一数组 |
 | `mb_master_send()` / `mb_master_busy()` / `mb_master_done()` | 主站查询的发起、在途与取结果 |
 | `mb_err_classify()` / `mb_err_str()` | 错误分级（异常/链路/用法/配置）与可读描述 |
+| `mb_err_exception_byte()` | 把协议异常映射为异常帧字节（1–4），其他错误返回 0 |
 | `mb_last_error()` / `mb_err_count()` / `mb_in_count()` / `mb_out_count()` | 运行统计，可直接对接日志或上位机诊断 |
 
 ### 错误模型
@@ -187,8 +165,8 @@ if (mb_master_send(&mb, &q) == MB_OK){
 | 类别 | 例子 | 从站行为 |
 |---|---|---|
 | `MB_CLASS_PROTO_EXC` | 非法功能码 / 越界地址 / 非法数量（异常码 1–4） | 回异常帧（`功能码 \| 0x80`） |
-| `MB_CLASS_COMM` | CRC 错、长度错、接收溢出 | **保持静默**，规范要求不回、等主站超时 |
-| `MB_CLASS_USAGE` | 从站模式调主站 API、从站 ID 超 1–247 | 由调用方处理返回值 |
+| `MB_CLASS_COMM` | CRC 错、长度错、接收溢出、应答超时、传输失败 | **保持静默**，规范要求不回、等主站超时 |
+| `MB_CLASS_USAGE` | 从站模式调主站 API、从站 id 为 0、查询目标超出 1–247 | 由调用方处理返回值 |
 | `MB_CLASS_CONFIG` | `mb_init()` 收到不可用配置 | 初始化失败 |
 
 ### 编译期配置
@@ -214,10 +192,9 @@ if (mb_master_send(&mb, &q) == MB_OK){
 - 在途查询仅一条（半双工 RS-485 的常规用法）；上一结果未被 `mb_master_done()` 取走前不允许发起新查询
 - CRC16 采用逐位计算（非查表），换取更小的代码体积，对 115200 bps 场景无压力
 
-## 路线图
+## 文档
 
-- [x] `tests/`：core 层脱离平台的单元测试（CTest 注册）
-- [x] `tests/stm32f407ve/`：Cortex-M4 板端自测（交叉编译 + 内存回环 + UART 自环）
+- [设计文档](docs/modbus-rtu-design.md)：Modbus RTU 协议原理、模块分层与实现细节
 
 ## 许可
 
